@@ -38,6 +38,22 @@ const TARGETS_FILE = './targets.json';
 let twitchTargets = [];
 let steamTargets = [];
 let saveTimeout = null;
+const steamStateCache = new Map();
+
+function restoreSteamCacheFromTargets() {
+  for (const t of steamTargets) {
+    if (t.lastKnownState && typeof t.lastKnownState.isOnline === 'boolean') {
+      steamStateCache.set(t.steamID64, {
+        personaState: t.lastKnownState.personaState || (t.lastKnownState.isOnline ? 'Online' : 'Offline'),
+        gameName: t.lastKnownState.gameName || null,
+        personaName: t.label || t.steamID64,
+        isOnline: t.lastKnownState.isOnline,
+        isPlaying: Boolean(t.lastKnownState.isPlaying),
+        lastUpdated: t.lastKnownState.updatedAt || Date.now()
+      });
+    }
+  }
+}
 
 function parseTargetsData(rawJsonString) {
   const data = JSON.parse(rawJsonString);
@@ -48,6 +64,7 @@ function parseTargetsData(rawJsonString) {
     twitchTargets = Array.isArray(data.twitch) ? data.twitch : [];
     steamTargets = Array.isArray(data.steam) ? data.steam : [];
   }
+  restoreSteamCacheFromTargets();
 }
 
 async function loadTargets() {
@@ -68,7 +85,7 @@ async function loadTargets() {
         const fileObj = gist.files && gist.files[GIST_FILENAME];
         if (fileObj && fileObj.content) {
           parseTargetsData(fileObj.content);
-          console.log(`✅ [Gist] Loaded ${twitchTargets.length} Twitch targets and ${steamTargets.length} Steam targets.`);
+          console.log(`✅ [Gist] Loaded ${twitchTargets.length} Twitch targets and ${steamTargets.length} Steam targets (restored ${steamStateCache.size} cached Steam states).`);
           fs.writeFileSync(TARGETS_FILE, JSON.stringify({ twitch: twitchTargets, steam: steamTargets }, null, 2));
           return;
         } else {
@@ -109,7 +126,7 @@ function saveTargets() {
     console.error("Failed to write local targets.json:", e.message);
   }
 
-  // Sync to GitHub Gist (debounced by 2s to prevent API spam during bulk Steam name updates)
+  // Sync to GitHub Gist (debounced by 2s to prevent API spam during bulk Steam updates)
   if (GITHUB_TOKEN && GIST_ID) {
     if (saveTimeout) clearTimeout(saveTimeout);
     saveTimeout = setTimeout(async () => {
@@ -164,10 +181,21 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
-function sendTelegramNotification(text) {
-  telegramBot.sendMessage(ALLOWED_USER_ID, text, { parse_mode: 'HTML' }).catch(err => {
-    console.error('Failed to send Telegram message:', err.message);
-  });
+async function sendTelegramNotification(text, retries = 3) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      await telegramBot.sendMessage(ALLOWED_USER_ID, text, { parse_mode: 'HTML' });
+      return true;
+    } catch (err) {
+      const retryAfterSec = err?.response?.body?.parameters?.retry_after;
+      console.error(`Failed to send Telegram message (attempt ${attempt}/${retries}):`, err.message);
+      if (attempt < retries) {
+        const delayMs = retryAfterSec ? (retryAfterSec + 1) * 1000 : attempt * 1500;
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  return false;
 }
 
 // ==========================================
@@ -333,7 +361,7 @@ telegramBot.on('message', (msg) => {
   if (!msg.text || msg.text.startsWith('/')) return;
   const chatId = msg.chat.id;
   if (!isAllowed(chatId)) return;
-  
+
   const state = chatStates.get(chatId);
   if (!state) return;
 
@@ -344,14 +372,14 @@ telegramBot.on('message', (msg) => {
   } else if (state.action === 'ADD_TWITCH_USERNAME') {
     const username = msg.text.trim().toLowerCase();
     const channel = state.payload.channel;
-    
+
     if (twitchTargets.some(t => t.channel === channel && t.username === username)) {
       telegramBot.sendMessage(chatId, `You are already tracking ${username} in #${channel}.`);
     } else {
       twitchTargets.push({ channel, username });
       saveTargets();
       telegramBot.sendMessage(chatId, `✅ Now tracking <code>${escapeHtml(username)}</code> in #${escapeHtml(channel)}.`, { parse_mode: 'HTML' });
-      
+
       if (twitchClient) {
         const currentChannels = twitchClient.getChannels().map(c => c.replace(/^#/, ''));
         if (!currentChannels.includes(channel)) {
@@ -368,7 +396,7 @@ telegramBot.on('message', (msg) => {
       const removed = twitchTargets.splice(index, 1)[0];
       saveTargets();
       telegramBot.sendMessage(chatId, `🗑️ Stopped tracking <code>${escapeHtml(removed.username)}</code> in #${escapeHtml(removed.channel)}.`, { parse_mode: 'HTML' });
-      
+
       if (twitchClient && !twitchTargets.some(t => t.channel === removed.channel)) {
         twitchClient.part(removed.channel).catch(err => console.error(`Failed to part #${removed.channel}:`, err));
       }
@@ -444,8 +472,6 @@ function processRemoveSteam(chatId, index) {
 // STEAM STATUS MONITOR ENGINE
 // ==========================================
 
-const steamStateCache = new Map();
-
 function getSteamStatusString(steamID64) {
   const cached = steamStateCache.get(steamID64);
   if (!cached) return '🔍 <i>Fetching status...</i>';
@@ -460,13 +486,14 @@ const lastNotificationTime = new Map();
 const offlineStreakMap = new Map();
 const notPlayingStreakMap = new Map();
 
-function updateSteamStateCache(steamID64, rawState) {
+async function updateSteamStateCache(steamID64, rawState) {
   const targetObj = steamTargets.find(t => t.steamID64 === steamID64);
   const personaName = rawState.personaName || targetObj?.label || steamID64;
+  let shouldSaveTargets = false;
 
   if (targetObj && rawState.personaName && targetObj.label !== rawState.personaName) {
     targetObj.label = rawState.personaName;
-    saveTargets();
+    shouldSaveTargets = true;
   }
 
   const old = steamStateCache.get(steamID64);
@@ -521,53 +548,95 @@ function updateSteamStateCache(steamID64, rawState) {
     rawState: rawState.rawState
   };
 
+  const notifications = [];
+
   if (old) {
     if (!old.isOnline && newState.isOnline) {
-      lastNotificationTime.set(steamID64, Date.now());
       const gameInfo = newState.isPlaying ? ` and started playing 🎮 <b>${escapeHtml(newState.gameName)}</b>` : '';
-      const msg = `🟢 <b>STEAM USER ONLINE</b>\n` +
+      notifications.push(
+        `🟢 <b>STEAM USER ONLINE</b>\n` +
         `User: <b>${escapeHtml(personaName)}</b> is now Online${gameInfo}!\n` +
-        `<code>SteamID: ${steamID64}</code>`;
-      sendTelegramNotification(msg);
+        `<code>SteamID: ${steamID64}</code>`
+      );
     } else if (old.isOnline && !newState.isOnline) {
-      lastNotificationTime.set(steamID64, Date.now());
-      const msg = `🔴 <b>STEAM USER OFFLINE</b>\n` +
+      notifications.push(
+        `🔴 <b>STEAM USER OFFLINE</b>\n` +
         `User: <b>${escapeHtml(personaName)}</b> is now Offline.\n` +
-        `<code>SteamID: ${steamID64}</code>`;
-      sendTelegramNotification(msg);
+        `<code>SteamID: ${steamID64}</code>`
+      );
     }
 
     if (old.isOnline && newState.isOnline) {
       if (!old.isPlaying && newState.isPlaying) {
-        lastNotificationTime.set(steamID64, Date.now());
-        const msg = `🎮 <b>STEAM USER STARTED PLAYING</b>\n` +
+        notifications.push(
+          `🎮 <b>STEAM USER STARTED PLAYING</b>\n` +
           `User: <b>${escapeHtml(personaName)}</b> started playing <b>${escapeHtml(newState.gameName)}</b>!\n` +
-          `<code>SteamID: ${steamID64}</code>`;
-        sendTelegramNotification(msg);
+          `<code>SteamID: ${steamID64}</code>`
+        );
       } else if (old.isPlaying && !newState.isPlaying) {
-        lastNotificationTime.set(steamID64, Date.now());
-        const msg = `🛑 <b>STEAM USER STOPPED PLAYING</b>\n` +
+        notifications.push(
+          `🛑 <b>STEAM USER STOPPED PLAYING</b>\n` +
           `User: <b>${escapeHtml(personaName)}</b> stopped playing <i>${escapeHtml(old.gameName)}</i>.\n` +
-          `<code>SteamID: ${steamID64}</code>`;
-        sendTelegramNotification(msg);
+          `<code>SteamID: ${steamID64}</code>`
+        );
       } else if (old.isPlaying && newState.isPlaying && old.gameName !== newState.gameName) {
-        lastNotificationTime.set(steamID64, Date.now());
-        const msg = `🔄 <b>STEAM USER SWITCHED GAME</b>\n` +
+        notifications.push(
+          `🔄 <b>STEAM USER SWITCHED GAME</b>\n` +
           `User: <b>${escapeHtml(personaName)}</b> is now playing <b>${escapeHtml(newState.gameName)}</b> (was <i>${escapeHtml(old.gameName)}</i>).\n` +
-          `<code>SteamID: ${steamID64}</code>`;
-        sendTelegramNotification(msg);
+          `<code>SteamID: ${steamID64}</code>`
+        );
       }
     }
   }
 
+  // Send notifications BEFORE updating cache/Gist so failed Telegram sends are retried on the next poll
+  if (notifications.length > 0) {
+    for (const msg of notifications) {
+      const delivered = await sendTelegramNotification(msg);
+      if (!delivered) {
+        console.warn(`⚠️ Telegram delivery failed for ${steamID64}; keeping previous state to retry on next poll.`);
+        if (shouldSaveTargets) saveTargets();
+        return;
+      }
+    }
+    lastNotificationTime.set(steamID64, Date.now());
+  }
+
+  const personaStateStr = newState.rawState || (newState.isOnline ? 'Online' : 'Offline');
+  const gameNameStr = newState.gameName || null;
+
   steamStateCache.set(steamID64, {
-    personaState: newState.rawState || (newState.isOnline ? 'Online' : 'Offline'),
-    gameName: newState.gameName || null,
+    personaState: personaStateStr,
+    gameName: gameNameStr,
     personaName: personaName,
     isOnline: newState.isOnline,
     isPlaying: newState.isPlaying,
     lastUpdated: Date.now()
   });
+
+  // Persist confirmed state to target object -> Gist / local targets.json
+  if (targetObj) {
+    const prev = targetObj.lastKnownState;
+    if (
+      !prev ||
+      prev.isOnline !== newState.isOnline ||
+      prev.isPlaying !== newState.isPlaying ||
+      prev.gameName !== gameNameStr
+    ) {
+      targetObj.lastKnownState = {
+        isOnline: newState.isOnline,
+        isPlaying: newState.isPlaying,
+        gameName: gameNameStr,
+        personaState: personaStateStr,
+        updatedAt: Date.now()
+      };
+      shouldSaveTargets = true;
+    }
+  }
+
+  if (shouldSaveTargets) {
+    saveTargets();
+  }
 }
 
 function unescapeHtml(str) {
@@ -702,7 +771,7 @@ function parseSteamXml(xmlText, steamID64) {
 
   const personaName = getTag('steamID') || getTag('steamID64') || steamID64;
   const onlineStateRaw = (getTag('onlineState') || 'offline').toLowerCase();
-  
+
   let gameName = null;
 
   const stateMsg = getTag('stateMessage');
@@ -752,7 +821,7 @@ async function fetchSingleSteamUser(steamID64) {
       const htmlText = await res.text();
       const parsed = parseSteamHtml(htmlText, steamID64);
       if (parsed) {
-        updateSteamStateCache(steamID64, parsed);
+        await updateSteamStateCache(steamID64, parsed);
         return parsed;
       }
     }
@@ -774,7 +843,7 @@ async function fetchSingleSteamUser(steamID64) {
       const miniHtml = await miniRes.text();
       const parsed = parseSteamMiniprofile(miniHtml, steamID64);
       if (parsed) {
-        updateSteamStateCache(steamID64, parsed);
+        await updateSteamStateCache(steamID64, parsed);
         return parsed;
       }
     }
@@ -795,7 +864,7 @@ async function fetchSingleSteamUser(steamID64) {
       const xmlText = await xmlRes.text();
       const parsed = parseSteamXml(xmlText, steamID64);
       if (parsed) {
-        updateSteamStateCache(steamID64, parsed);
+        await updateSteamStateCache(steamID64, parsed);
         return parsed;
       }
     }
@@ -806,41 +875,48 @@ async function fetchSingleSteamUser(steamID64) {
   return null;
 }
 
+let isPollingSteam = false;
+
 async function pollAllSteamTargets() {
-  if (steamTargets.length === 0) return;
+  if (steamTargets.length === 0 || isPollingSteam) return;
+  isPollingSteam = true;
 
-  const STEAM_API_KEY = process.env.STEAM_API_KEY;
+  try {
+    const STEAM_API_KEY = process.env.STEAM_API_KEY;
 
-  if (STEAM_API_KEY && STEAM_API_KEY.trim()) {
-    try {
-      const ids = steamTargets.map(t => t.steamID64).join(',');
-      const url = `https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/?key=${STEAM_API_KEY.trim()}&steamids=${ids}`;
-      const res = await fetch(url);
-      if (res.ok) {
-        const json = await res.json();
-        const players = json?.response?.players || [];
-        for (const player of players) {
-          const sid = player.steamid;
-          const isOnline = (player.personastate ?? 0) > 0;
-          const gameName = player.gameextrainfo || null;
-          const isPlaying = isOnline && Boolean(gameName);
-          updateSteamStateCache(sid, {
-            personaName: player.personaname,
-            isOnline,
-            isPlaying,
-            gameName,
-            rawState: player.personastate
-          });
+    if (STEAM_API_KEY && STEAM_API_KEY.trim()) {
+      try {
+        const ids = steamTargets.map(t => t.steamID64).join(',');
+        const url = `https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/?key=${STEAM_API_KEY.trim()}&steamids=${ids}`;
+        const res = await fetch(url);
+        if (res.ok) {
+          const json = await res.json();
+          const players = json?.response?.players || [];
+          for (const player of players) {
+            const sid = player.steamid;
+            const isOnline = (player.personastate ?? 0) > 0;
+            const gameName = player.gameextrainfo || null;
+            const isPlaying = isOnline && Boolean(gameName);
+            await updateSteamStateCache(sid, {
+              personaName: player.personaname,
+              isOnline,
+              isPlaying,
+              gameName,
+              rawState: player.personastate
+            });
+          }
+          return;
         }
-        return;
+      } catch (e) {
+        console.error('Steam Web API poll error, falling back to scrapers:', e.message);
       }
-    } catch (e) {
-      console.error('Steam Web API poll error, falling back to scrapers:', e.message);
     }
-  }
 
-  for (const target of steamTargets) {
-    await fetchSingleSteamUser(target.steamID64);
+    for (const target of steamTargets) {
+      await fetchSingleSteamUser(target.steamID64);
+    }
+  } finally {
+    isPollingSteam = false;
   }
 }
 
@@ -929,7 +1005,7 @@ function initTwitchClient() {
   twitchClient.on('names', (channel, users) => {
     const chan = channel.replace(/^#/, '');
     totalNamesReceived.set(chan, (totalNamesReceived.get(chan) || 0) + users.length);
-    
+
     const targetsInChannel = twitchTargets.filter(t => t.channel === chan);
     for (const target of targetsInChannel) {
       const key = `${chan}:${target.username}`;
@@ -945,7 +1021,7 @@ function initTwitchClient() {
   twitchClient.on('join', (channel, username, self) => {
     const chan = channel.replace(/^#/, '');
     if (self) return;
-    
+
     const isTarget = twitchTargets.some(t => t.channel === chan && t.username === username.toLowerCase());
     if (isTarget) {
       const key = `${chan}:${username.toLowerCase()}`;
