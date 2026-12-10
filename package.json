@@ -10,7 +10,6 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "discord.js-selfbot-v13": "^3.4.3",
     "express": "^4.19.2",
     "node-telegram-bot-api": "^0.66.0",
     "steamid": "^2.0.0",
