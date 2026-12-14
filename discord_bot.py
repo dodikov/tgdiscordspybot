@@ -189,6 +189,9 @@ def check_presences_manually():
                 status_emoji = emoji_map.get(current_status, "⚪")
                 user_obj = client.get_user(int(user_id))
                 username = user_obj.name if user_obj else "Target User"
+                if (old_status == "offline") != (current_status == "offline"):
+                    presence = "offline" if current_status == "offline" else "online"
+                    print(f"[Discord Status] {username if user_obj else user_id} — {presence}", flush=True)
                 msg = (
                     f"{status_emoji} <b>{esc(username)}</b>'s status changed: \n"
                     f"From: <code>{esc(old_status)}</code> \n"

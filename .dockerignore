@@ -1,0 +1,7 @@
+.git
+node_modules
+__pycache__
+.env*
+targets.json*
+tracking_config.json*
+test

@@ -1,43 +1,34 @@
-const express = require('express');
 const tmi = require('tmi.js');
-const TelegramBot = require('node-telegram-bot-api');
 const SteamID = require('steamid');
-const fs = require('fs');
-
-const app = express();
-const PORT = process.env.PORT || 3000;
+const { setTimeout: sleep } = require('node:timers/promises');
+const { Store } = require('./storage');
+const { Telegram } = require('./telegram');
+const { createMonitor, log, duration } = require('./monitoring');
 
 // ==========================================
 // ENVIRONMENT VARIABLES
 // ==========================================
-const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
-const ALLOWED_USER_ID = process.env.ALLOWED_USER_ID ? parseInt(process.env.ALLOWED_USER_ID, 10) : null;
-
-// GitHub Gist Persistence Variables
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN; // Personal Access Token with 'gist' scope
-const GIST_ID = process.env.GIST_ID;           // The ID from your Gist URL
-const GIST_FILENAME = process.env.GIST_FILENAME || 'targets.json';
-
-// Render automatically provides RENDER_EXTERNAL_URL on free & paid web services
-const APP_URL = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL;
+const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN?.trim();
+const ALLOWED_USER_ID = Number(process.env.ALLOWED_USER_ID);
+const STEAM_POLL_MS = Math.max(10, Math.min(3600, Number(process.env.STEAM_POLL_SECONDS) || 15)) * 1000;
+const store = new Store();
+const shutdown = new AbortController();
 
 if (!TELEGRAM_TOKEN) {
   console.error("❌ Error: TELEGRAM_TOKEN environment variable is required.");
   process.exit(1);
 }
 
-if (!ALLOWED_USER_ID || isNaN(ALLOWED_USER_ID)) {
+if (!ALLOWED_USER_ID || !Number.isSafeInteger(ALLOWED_USER_ID)) {
   console.error("❌ Error: A valid ALLOWED_USER_ID environment variable is required.");
   process.exit(1);
 }
 
 // ==========================================
-// GITHUB GIST + LOCAL FALLBACK STORAGE
+// GITHUB GIST OR LOCAL STORAGE
 // ==========================================
-const TARGETS_FILE = './targets.json';
 let twitchTargets = [];
 let steamTargets = [];
-let saveTimeout = null;
 const steamStateCache = new Map();
 
 function restoreSteamCacheFromTargets() {
@@ -55,123 +46,38 @@ function restoreSteamCacheFromTargets() {
   }
 }
 
-function parseTargetsData(rawJsonString) {
-  const data = JSON.parse(rawJsonString);
-  if (Array.isArray(data)) {
-    twitchTargets = data;
-    steamTargets = [];
-  } else if (data && typeof data === 'object') {
-    twitchTargets = Array.isArray(data.twitch) ? data.twitch : [];
-    steamTargets = Array.isArray(data.steam) ? data.steam : [];
-  }
-  restoreSteamCacheFromTargets();
-}
-
 async function loadTargets() {
-  // 1. Try loading from GitHub Gist first
-  if (GITHUB_TOKEN && GIST_ID) {
+  let retry = 5000;
+  while (!shutdown.signal.aborted) {
     try {
-      const res = await fetch(`https://api.github.com/gists/${GIST_ID}`, {
-        headers: {
-          'Authorization': `Bearer ${GITHUB_TOKEN}`,
-          'Accept': 'application/vnd.github+json',
-          'User-Agent': 'Twitch-Steam-Telegram-Tracker',
-          'X-GitHub-Api-Version': '2022-11-28'
-        }
-      });
-
-      if (res.ok) {
-        const gist = await res.json();
-        const fileObj = gist.files && gist.files[GIST_FILENAME];
-        if (fileObj && fileObj.content) {
-          parseTargetsData(fileObj.content);
-          console.log(`✅ [Gist] Loaded ${twitchTargets.length} Twitch targets and ${steamTargets.length} Steam targets (restored ${steamStateCache.size} cached Steam states).`);
-          fs.writeFileSync(TARGETS_FILE, JSON.stringify({ twitch: twitchTargets, steam: steamTargets }, null, 2));
-          return;
-        } else {
-          console.warn(`⚠️ [Gist] File "${GIST_FILENAME}" not found in Gist. It will be created on next save.`);
-        }
-      } else {
-        console.error(`❌ [Gist] Failed to fetch Gist (HTTP ${res.status}): ${await res.text()}`);
-      }
-    } catch (e) {
-      console.error("❌ [Gist] Error loading from GitHub Gist:", e.message);
-    }
-  } else {
-    console.warn("⚠️ GITHUB_TOKEN or GIST_ID not set. Falling back to ephemeral local targets.json.");
-  }
-
-  // 2. Fallback to local file if Gist isn't configured or failed
-  if (fs.existsSync(TARGETS_FILE)) {
-    try {
-      parseTargetsData(fs.readFileSync(TARGETS_FILE, 'utf8'));
-      console.log(`📂 [Local] Loaded ${twitchTargets.length} Twitch targets and ${steamTargets.length} Steam targets.`);
-    } catch (e) {
-      console.error("Failed to load local targets.json:", e.message);
+      const data = await store.load();
+      twitchTargets = data.twitch;
+      steamTargets = data.steam;
+      restoreSteamCacheFromTargets();
+      log('loaded', { storage: store.status, steam: steamTargets.length, twitch: twitchTargets.length });
+      return;
+    } catch (err) {
+      store.status = 'error';
+      log('load-failed', { error: err.name, reason: err.message.match(/GitHub HTTP \d+/)?.[0], retry });
+      if (retry === 5000) telegramBot.sendMessage(ALLOWED_USER_ID, '⚠️ Не удалось загрузить настройки. Запись заблокирована, повторяю загрузку.');
+      await sleep(retry, undefined, { signal: shutdown.signal }).catch(() => {});
+      retry = Math.min(retry * 2, 300000);
     }
   }
 }
 
 function saveTargets() {
-  const data = {
-    twitch: twitchTargets,
-    steam: steamTargets
-  };
-  const jsonContent = JSON.stringify(data, null, 2);
-
-  // Save locally right away
-  try {
-    fs.writeFileSync(TARGETS_FILE, jsonContent);
-  } catch (e) {
-    console.error("Failed to write local targets.json:", e.message);
-  }
-
-  // Sync to GitHub Gist (debounced by 2s to prevent API spam during bulk Steam updates)
-  if (GITHUB_TOKEN && GIST_ID) {
-    if (saveTimeout) clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(async () => {
-      try {
-        const res = await fetch(`https://api.github.com/gists/${GIST_ID}`, {
-          method: 'PATCH',
-          headers: {
-            'Authorization': `Bearer ${GITHUB_TOKEN}`,
-            'Accept': 'application/vnd.github+json',
-            'Content-Type': 'application/json',
-            'User-Agent': 'Twitch-Steam-Telegram-Tracker',
-            'X-GitHub-Api-Version': '2022-11-28'
-          },
-          body: JSON.stringify({
-            files: {
-              [GIST_FILENAME]: {
-                content: JSON.stringify({ twitch: twitchTargets, steam: steamTargets }, null, 2)
-              }
-            }
-          })
-        });
-
-        if (!res.ok) {
-          console.error(`❌ [Gist] Failed to save targets (HTTP ${res.status}): ${await res.text()}`);
-        } else {
-          console.log(`💾 [Gist] Synced ${twitchTargets.length} Twitch and ${steamTargets.length} Steam targets.`);
-        }
-      } catch (e) {
-        console.error("❌ [Gist] Error syncing to GitHub Gist:", e.message);
-      }
-    }, 2000);
-  }
+  store.save();
 }
 
 // ==========================================
 // TELEGRAM STATE & BOT INITIALIZATION
 // ==========================================
 const chatStates = new Map();
-let notifiedTwitchUsers = new Set();
-let totalNamesReceived = new Map();
+const notifiedTwitchUsers = new Set();
 
-const telegramBot = new TelegramBot(TELEGRAM_TOKEN, { polling: true });
+const telegramBot = new Telegram(TELEGRAM_TOKEN, ALLOWED_USER_ID, store);
 const isAllowed = (chatId) => chatId === ALLOWED_USER_ID;
-
-telegramBot.on('polling_error', (error) => console.error(`Telegram Polling Error:`, error.message));
 
 function escapeHtml(str) {
   if (!str) return '';
@@ -181,28 +87,37 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
-async function sendTelegramNotification(text, retries = 3) {
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    try {
-      await telegramBot.sendMessage(ALLOWED_USER_ID, text, { parse_mode: 'HTML' });
-      return true;
-    } catch (err) {
-      const retryAfterSec = err?.response?.body?.parameters?.retry_after;
-      console.error(`Failed to send Telegram message (attempt ${attempt}/${retries}):`, err.message);
-      if (attempt < retries) {
-        const delayMs = retryAfterSec ? (retryAfterSec + 1) * 1000 : attempt * 1500;
-        await new Promise(resolve => setTimeout(resolve, delayMs));
-      }
-    }
-  }
-  return false;
+function sendTelegramNotification(text) {
+  if (shutdown.signal.aborted) return false;
+  return telegramBot.notify(text);
 }
 
 // ==========================================
 // TELEGRAM COMMAND HANDLERS
 // ==========================================
 
-telegramBot.onText(/\/start/, (msg) => {
+telegramBot.onText(/^\/health$/, () => {
+  const poll = lastSteamSuccess ? `${duration(Date.now() - lastSteamSuccess)} назад` : 'нет данных';
+  telegramBot.sendMessage(ALLOWED_USER_ID, `${monitor.report()}\nУспешный опрос Steam — ${poll}`);
+});
+telegramBot.onText(/^\/test$/, () => telegramBot.sendMessage(ALLOWED_USER_ID, '✅ Telegram работает.'));
+telegramBot.onText(/^\/(pause|resume)$/, (msg, match) => {
+  store.data.paused = match[1] === 'pause';
+  saveTargets();
+  telegramBot.sendMessage(msg.chat.id, store.data.paused ? 'Новые уведомления Steam и Twitch приостановлены.' : 'Уведомления возобновлены.');
+});
+telegramBot.onText(/^\/quiet(?:\s+(.+))?$/, (msg, match) => {
+  const value = match[1]?.trim();
+  const range = value?.split(/\s+/).map(Number);
+  if (value === 'off') delete store.data.quiet;
+  else if (range?.length === 2 && range[0] !== range[1] && range.every(h => Number.isInteger(h) && h >= 0 && h <= 23)) {
+    store.data.quiet = range;
+  } else return telegramBot.sendMessage(msg.chat.id, 'Пример — /quiet 22 7 (UTC) или /quiet off');
+  saveTargets();
+  telegramBot.sendMessage(msg.chat.id, `Тихие часы — ${store.data.quiet?.join('–') || 'выключены'} UTC`);
+});
+
+telegramBot.onText(/^\/start(?:@\w+)?$/, (msg) => {
   const chatId = msg.chat.id;
   if (!isAllowed(chatId)) {
     console.log(`Unauthorized access attempt from Chat ID: ${chatId}`);
@@ -217,7 +132,9 @@ telegramBot.onText(/\/start/, (msg) => {
     `/addsteam [id/url] - Track a Steam user by SteamID64, profile link, or custom URL\n` +
     `/removesteam [number] - Stop tracking a Steam target\n\n` +
     `📋 <b>General:</b>\n` +
-    `/list - View all tracked Twitch and Steam targets`;
+    `/list - View all tracked Twitch and Steam targets\n` +
+    `/health - Диагностика и пинги\n/test - Проверка Telegram\n` +
+    `/pause /resume - Пауза и возобновление уведомлений\n/quiet 22 7 - Тихие часы UTC, /quiet off — отключить`;
 
   telegramBot.sendMessage(chatId, welcomeText, { parse_mode: 'HTML' });
 });
@@ -474,7 +391,7 @@ function processRemoveSteam(chatId, index) {
 
 function getSteamStatusString(steamID64) {
   const cached = steamStateCache.get(steamID64);
-  if (!cached) return '🔍 <i>Fetching status...</i>';
+  if (!cached) return '❔ <i>Unknown</i>';
   if (!cached.isOnline) return '🔴 <b>Offline</b>';
   if (cached.isPlaying) {
     return `🟢 <b>Online</b> [Playing 🎮 <b>${escapeHtml(cached.gameName)}</b>]`;
@@ -482,12 +399,12 @@ function getSteamStatusString(steamID64) {
   return `🟢 <b>Online</b>`;
 }
 
-const lastNotificationTime = new Map();
 const offlineStreakMap = new Map();
 const notPlayingStreakMap = new Map();
 
-async function updateSteamStateCache(steamID64, rawState) {
+function updateSteamStateCache(steamID64, rawState) {
   const targetObj = steamTargets.find(t => t.steamID64 === steamID64);
+  if (!targetObj || shutdown.signal.aborted) return;
   const personaName = rawState.personaName || targetObj?.label || steamID64;
   let shouldSaveTargets = false;
 
@@ -589,17 +506,15 @@ async function updateSteamStateCache(steamID64, rawState) {
     }
   }
 
-  // Send notifications BEFORE updating cache/Gist so failed Telegram sends are retried on the next poll
+  // Enqueue and update the snapshot in the same turn, so both persist together.
   if (notifications.length > 0) {
     for (const msg of notifications) {
-      const delivered = await sendTelegramNotification(msg);
-      if (!delivered) {
-        console.warn(`⚠️ Telegram delivery failed for ${steamID64}; keeping previous state to retry on next poll.`);
+      if (!sendTelegramNotification(msg)) {
+        console.warn('[Steam] Queue full, keeping the old state for the next poll.');
         if (shouldSaveTargets) saveTargets();
         return;
       }
     }
-    lastNotificationTime.set(steamID64, Date.now());
   }
 
   const personaStateStr = newState.rawState || (newState.isOnline ? 'Online' : 'Offline');
@@ -677,6 +592,7 @@ function parseSteamHtml(htmlText, steamID64) {
   }
 
   const headerMatch = htmlText.match(/<div class="profile_in_game_header">([\s\S]*?)<\/div>/i);
+  if (!/\b(in-game|online|away|snooze|busy|offline)\b/i.test(`${personaBlock?.[1]} ${headerMatch?.[1]}`)) return null;
   if (headerMatch) {
     const headerText = headerMatch[1].trim().toLowerCase();
     if (headerText.includes('in-game')) {
@@ -724,6 +640,7 @@ function parseSteamMiniprofile(htmlText, steamID64) {
   let personaName = steamID64;
 
   const nameMatch = htmlText.match(/<span class="persona\s+([^"]+)">([\s\S]*?)<\/span>/i);
+  if (!nameMatch || !/\b(in-game|online|away|snooze|busy|offline)\b/i.test(nameMatch[1])) return null;
   if (nameMatch) {
     const cls = nameMatch[1].toLowerCase();
     personaName = unescapeHtml(nameMatch[2].replace(/<[^>]+>/g, '').trim());
@@ -770,7 +687,9 @@ function parseSteamXml(xmlText, steamID64) {
   };
 
   const personaName = getTag('steamID') || getTag('steamID64') || steamID64;
-  const onlineStateRaw = (getTag('onlineState') || 'offline').toLowerCase();
+  const onlineStateRaw = getTag('onlineState')?.toLowerCase();
+  if (!['online', 'offline', 'in-game', 'away', 'snooze', 'busy', 'looking to trade', 'looking to play'].includes(onlineStateRaw) ||
+      getTag('steamID64') !== steamID64) return null;
 
   let gameName = null;
 
@@ -806,10 +725,14 @@ function parseSteamXml(xmlText, steamID64) {
   };
 }
 
+function steamFetch(url, options = {}) {
+  return fetch(url, { ...options, signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(10000)]) });
+}
+
 async function fetchSingleSteamUser(steamID64) {
   try {
     const url = `https://steamcommunity.com/profiles/${steamID64}/?_=${Date.now()}`;
-    const res = await fetch(url, {
+    const res = await steamFetch(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept-Language': 'en-US,en;q=0.9',
@@ -832,7 +755,7 @@ async function fetchSingleSteamUser(steamID64) {
   try {
     const accountId = (BigInt(steamID64) - 76561197960265728n).toString();
     const miniUrl = `https://steamcommunity.com/miniprofile/${accountId}?_=${Date.now()}`;
-    const miniRes = await fetch(miniUrl, {
+    const miniRes = await steamFetch(miniUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -853,7 +776,7 @@ async function fetchSingleSteamUser(steamID64) {
 
   try {
     const xmlUrl = `https://steamcommunity.com/profiles/${steamID64}/?xml=1&_=${Date.now()}`;
-    const xmlRes = await fetch(xmlUrl, {
+    const xmlRes = await steamFetch(xmlUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -875,26 +798,33 @@ async function fetchSingleSteamUser(steamID64) {
   return null;
 }
 
-let isPollingSteam = false;
+let lastSteamProgress = 0;
+let lastSteamSuccess = 0;
+let steamStatus = 'starting';
+let steamTimer;
 
 async function pollAllSteamTargets() {
-  if (steamTargets.length === 0 || isPollingSteam) return;
-  isPollingSteam = true;
-
+  if (!steamTargets.length || shutdown.signal.aborted) return;
+  const pending = new Set(steamTargets.map(t => t.steamID64));
+  lastSteamProgress = Date.now();
   try {
     const STEAM_API_KEY = process.env.STEAM_API_KEY;
 
     if (STEAM_API_KEY && STEAM_API_KEY.trim()) {
-      try {
-        const ids = steamTargets.map(t => t.steamID64).join(',');
+      const all = [...pending];
+      for (let i = 0; i < all.length && !shutdown.signal.aborted; i += 100) {
+        lastSteamProgress = Date.now();
+        const ids = all.slice(i, i + 100).join(',');
         const url = `https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/?key=${STEAM_API_KEY.trim()}&steamids=${ids}`;
-        const res = await fetch(url);
+        const res = await steamFetch(url);
         if (res.ok) {
           const json = await res.json();
           const players = json?.response?.players || [];
           for (const player of players) {
             const sid = player.steamid;
-            const isOnline = (player.personastate ?? 0) > 0;
+            if (!pending.has(sid) || !Number.isInteger(player.personastate)) continue;
+            pending.delete(sid);
+            const isOnline = player.personastate > 0;
             const gameName = player.gameextrainfo || null;
             const isPlaying = isOnline && Boolean(gameName);
             await updateSteamStateCache(sid, {
@@ -905,18 +835,24 @@ async function pollAllSteamTargets() {
               rawState: player.personastate
             });
           }
-          return;
+        } else {
+          log('steam-http', { status: res.status });
+          break;
         }
-      } catch (e) {
-        console.error('Steam Web API poll error, falling back to scrapers:', e.message);
+      }
+    } else {
+      for (const id of pending) {
+        if (shutdown.signal.aborted) break;
+        lastSteamProgress = Date.now();
+        if (await fetchSingleSteamUser(id)) pending.delete(id);
       }
     }
-
-    for (const target of steamTargets) {
-      await fetchSingleSteamUser(target.steamID64);
-    }
+  } catch (err) {
+    log('steam-error', { error: err.name });
   } finally {
-    isPollingSteam = false;
+    lastSteamProgress = Date.now();
+    steamStatus = pending.size ? 'unknown' : 'ok';
+    if (!pending.size) lastSteamSuccess = Date.now();
   }
 }
 
@@ -949,7 +885,7 @@ async function resolveSteamInput(input, callback) {
 
   try {
     const url = clean.startsWith('http') ? `${clean}/?xml=1` : `https://steamcommunity.com/id/${clean}/?xml=1`;
-    const res = await fetch(url, {
+    const res = await steamFetch(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
       }
@@ -967,7 +903,7 @@ async function resolveSteamInput(input, callback) {
 
   try {
     const url = clean.startsWith('http') ? clean : `https://steamcommunity.com/id/${clean}`;
-    const res = await fetch(url, {
+    const res = await steamFetch(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
       }
@@ -990,6 +926,7 @@ async function resolveSteamInput(input, callback) {
 // TWITCH IRC CLIENT (`tmi.js`)
 // ==========================================
 let twitchClient = null;
+let twitchStatus = 'starting';
 
 function initTwitchClient() {
   const uniqueTwitchChannels = [...new Set(twitchTargets.map(t => t.channel))];
@@ -998,22 +935,23 @@ function initTwitchClient() {
     channels: uniqueTwitchChannels
   });
 
-  twitchClient.connect().then(() => {
-    console.log(`✅ Connected to Twitch IRC (${uniqueTwitchChannels.length} channels).`);
-  }).catch(console.error);
+  twitchClient.on('connected', () => { twitchStatus = 'ok'; log('twitch-connected'); });
+  twitchClient.on('disconnected', () => {
+    twitchStatus = 'disconnected';
+    notifiedTwitchUsers.clear();
+    log('twitch-disconnected');
+  });
+  twitchClient.connect().catch(() => { twitchStatus = 'error'; log('twitch-error'); });
 
   twitchClient.on('names', (channel, users) => {
     const chan = channel.replace(/^#/, '');
-    totalNamesReceived.set(chan, (totalNamesReceived.get(chan) || 0) + users.length);
 
     const targetsInChannel = twitchTargets.filter(t => t.channel === chan);
     for (const target of targetsInChannel) {
       const key = `${chan}:${target.username}`;
       if (!notifiedTwitchUsers.has(key) && users.includes(target.username)) {
-        notifiedTwitchUsers.add(key);
         const msg = `👀 <b>TWITCH TARGET FOUND</b>: <code>${escapeHtml(target.username)}</code> is already sitting in #${escapeHtml(chan)}!`;
-        console.log(msg);
-        sendTelegramNotification(msg);
+        if (sendTelegramNotification(msg)) notifiedTwitchUsers.add(key);
       }
     }
   });
@@ -1025,10 +963,9 @@ function initTwitchClient() {
     const isTarget = twitchTargets.some(t => t.channel === chan && t.username === username.toLowerCase());
     if (isTarget) {
       const key = `${chan}:${username.toLowerCase()}`;
-      notifiedTwitchUsers.add(key);
+      if (notifiedTwitchUsers.has(key)) return;
       const msg = `🟢 <b>TWITCH TARGET JOINED</b>: <code>${escapeHtml(username)}</code> entered #${escapeHtml(chan)}`;
-      console.log(msg);
-      sendTelegramNotification(msg);
+      if (sendTelegramNotification(msg)) notifiedTwitchUsers.add(key);
     }
   });
 
@@ -1040,7 +977,6 @@ function initTwitchClient() {
       const key = `${chan}:${username.toLowerCase()}`;
       notifiedTwitchUsers.delete(key);
       const msg = `🔴 <b>TWITCH TARGET LEFT</b>: <code>${escapeHtml(username)}</code> left #${escapeHtml(chan)}`;
-      console.log(msg);
       sendTelegramNotification(msg);
     }
   });
@@ -1054,55 +990,42 @@ function initTwitchClient() {
     const isTarget = twitchTargets.some(t => t.channel === chan && t.username === username);
     if (isTarget) {
       const msg = `💬 <b>TWITCH TARGET SPOKE</b>: <code>${escapeHtml(username)}</code> in #${escapeHtml(chan)}: "${escapeHtml(message)}"`;
-      console.log(msg);
       sendTelegramNotification(msg);
     }
   });
 }
 
-// ==========================================
-// EXPRESS HEALTH SERVER (INTERNAL + EXTERNAL PINGER READY)
-// ==========================================
-
-app.get('/', (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.status(200).send('Twitch & Steam Telegram Tracker Bot is running!');
-});
-
-// Dedicated endpoint for external pingers (cron-job.org, UptimeRobot, etc.) & internal self-ping
-app.all(['/ping', '/health'], (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.status(200).json({
-    status: 'ok',
-    uptime: Math.floor(process.uptime()),
-    timestamp: new Date().toISOString()
-  });
-});
-
-app.listen(PORT, () => {
-  console.log(`🌐 Web server listening on port ${PORT}`);
-
-  // Internal Self-Pinger (runs alongside your external pinger unless DISABLE_SELF_PING=true)
-  if (APP_URL && process.env.DISABLE_SELF_PING !== 'true') {
-    const pingUrl = `${APP_URL.replace(/\/+$/, '')}/ping`;
-    console.log(`⏰ Internal self-pinger active for: ${pingUrl}`);
-    setInterval(async () => {
-      try {
-        const res = await fetch(pingUrl);
-        console.log(`💓 Internal self-ping status: ${res.status}`);
-      } catch (err) {
-        console.error(`⚠️ Internal self-ping failed:`, err.message);
-      }
-    }, 10 * 60 * 1000);
-  }
-});
-
-// ==========================================
-// ASYNC BOOTSTRAP
-// ==========================================
-(async () => {
+let monitor;
+async function start(childStatus) {
+  monitor = createMonitor({ store, bot: telegramBot, components(now) {
+    const stalled = lastSteamProgress && now - lastSteamProgress > STEAM_POLL_MS + 90000;
+    return {
+      steam: steamTargets.length ? (stalled ? 'stalled' : steamStatus) : 'idle',
+      twitch: twitchTargets.length ? twitchStatus : 'idle',
+      pythonProcess: childStatus()
+    };
+  } });
+  monitor.listen();
+  void telegramBot.poll();
   await loadTargets();
+  if (shutdown.signal.aborted) return;
+  telegramBot.restore();
+  monitor.ready();
   initTwitchClient();
-  setInterval(pollAllSteamTargets, 5000);
-  setTimeout(pollAllSteamTargets, 1500);
-})();
+  async function tick() {
+    await pollAllSteamTargets();
+    if (!shutdown.signal.aborted) steamTimer = setTimeout(tick, STEAM_POLL_MS);
+  }
+  steamTimer = setTimeout(tick, 1500);
+}
+
+async function stop() {
+  shutdown.abort();
+  clearTimeout(steamTimer);
+  monitor?.close();
+  await telegramBot.close();
+  await store.flush();
+  if (store.dirty || store.runtimeDirty) log('unsaved-on-shutdown');
+}
+
+module.exports = { start, stop, parseSteamHtml, parseSteamMiniprofile, parseSteamXml };

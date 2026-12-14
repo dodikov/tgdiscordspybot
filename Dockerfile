@@ -1,4 +1,4 @@
-FROM node:20-bookworm-slim
+FROM node:24-bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
@@ -20,7 +20,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 # Установка Node.js-зависимостей
 COPY package*.json ./
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 
 # Копирование исходного кода
 COPY . .
