@@ -54,7 +54,7 @@ function createMonitor({ store, bot, components, env = process.env }) {
     const current = snapshot(now);
     const changes = [];
     for (const [name, state] of Object.entries(current.checks)) {
-      if (name === 'external' || name === 'telegram') continue;
+      if (name === 'external' || name === 'telegram' || name === 'steam') continue;
       const failed = ['error', 'unknown', 'disconnected', 'stalled'].includes(state);
       if (failed && !incidents.has(name)) {
         incidents.add(name);
