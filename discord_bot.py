@@ -25,6 +25,28 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GIST_ID = os.getenv("GIST_ID", "").strip()
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 
+
+# --- Telegram access control ---
+# Жёсткий фильтр по ID: команды обрабатываются только из разрешённого чата.
+# Аналог ALLOWED_USER_ID / isAllowed в steam.js и фильтра chat.id в telegram.js.
+def _parse_allowed_chat_id(value: str) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed or None  # 0 и не-числа недопустимы, как !ALLOWED_USER_ID в steam.js
+
+
+ALLOWED_CHAT_ID = _parse_allowed_chat_id(TELEGRAM_CHAT_ID)
+
+
+def is_allowed(chat_id) -> bool:
+    try:
+        return ALLOWED_CHAT_ID is not None and int(chat_id) == ALLOWED_CHAT_ID
+    except (TypeError, ValueError):
+        return False
+
+
 http_session: aiohttp.ClientSession | None = None
 is_discord_alert_sent = False
 known_presences: dict[str, str] = {}
@@ -361,6 +383,9 @@ async def background_monitor_loop():
 
 # --- 5. Telegram Command Polling ---
 async def handle_telegram_command(chat_id: int, text: str):
+    if not is_allowed(chat_id):
+        print(f"Unauthorized access attempt from Chat ID: {chat_id}")
+        return
     parts = text.strip().split()
     if not parts:
         return
@@ -527,7 +552,13 @@ async def telegram_polling_loop():
                         offset = update["update_id"] + 1
                         msg = update.get("message")
                         if msg and msg.get("chat") and msg.get("text"):
-                            await handle_telegram_command(msg["chat"]["id"], msg["text"])
+                            chat_id = msg["chat"]["id"]
+                            # Жёсткий фильтр: всё, что не из разрешённого чата, игнорируется
+                            # до вызова обработчика (как msg.chat.id !== this.chat в telegram.js).
+                            if not is_allowed(chat_id):
+                                print(f"[Telegram] Unauthorized access attempt from Chat ID: {chat_id}")
+                                continue
+                            await handle_telegram_command(chat_id, msg["text"])
                 else:
                     await asyncio.sleep(3)
         except asyncio.CancelledError:
@@ -542,6 +573,10 @@ async def main():
     global http_session
     if not DISCORD_TOKEN or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("Missing Discord bot configuration! Set DISCORD_USER_TOKEN, TELEGRAM_BOT_TOKEN, and TELEGRAM_CHAT_ID.")
+        return
+    if ALLOWED_CHAT_ID is None:
+        # Как в steam.js: без валидного числового ID запуск останавливается.
+        print("❌ Error: A valid TELEGRAM_CHAT_ID environment variable is required (numeric chat ID, like ALLOWED_USER_ID).")
         return
 
     http_session = aiohttp.ClientSession()
